@@ -74,8 +74,7 @@ function shield_set_status($status = NULL) {
   // - there are no shield credentials set
   // - OR we're allowing Drush to bypass Shield
   // - OR Shield is disabled via the GUI
-  // - OR the remote address is in the white list
-
+  // - OR the remote address is in the white list.
   $config = config('shield.settings');
 
   $user = $config->get('user');
@@ -202,18 +201,7 @@ function shield_boot() {
   $user = $config->get('user');
   $pass = $config->get('pass');
 
-  // Find out which credentials, if any, were submitted. If we have mod_php,
-  // or the credentials were passed as a URL parameter, they are in
-  // PHP_AUTH_USER and PHP_AUTH_PW.
-  $php_auth = !empty($_SERVER['PHP_AUTH_USER']) && isset($_SERVER['PHP_AUTH_PW']);
-  $auth_var = NULL;
-  if (substr(php_sapi_name(), 0, 3) == 'cgi' || substr(php_sapi_name(), 0, 3) == 'fpm') {
-    // We have (some sort of) CGI.
-    $auth_var = isset($_SERVER['REDIRECT_REMOTE_USER']) ? 'REDIRECT_REMOTE_USER' : 'REMOTE_USER';
-    if (empty($_SERVER[$auth_var])) {
-      $auth_var = NULL;
-    }
-  }
+  $credentials = shield_get_credentials($_SERVER, php_sapi_name());
 
   // Flood control. The check has to happen before the credentials are
   // compared, otherwise an attacker would keep getting an unlimited number of
@@ -223,7 +211,7 @@ function shield_boot() {
   // settings but not shield_remote_address: that key can name a header the
   // client controls, which would let an attacker pick a new identifier for
   // every guess.
-  $flood = $config->get('flood_control') && ($php_auth || $auth_var) && ip_address();
+  $flood = $config->get('flood_control') && $credentials && ip_address();
   if ($flood) {
     // The flood functions are not loaded this early in the bootstrap.
     require_once BACKDROP_ROOT . '/core/includes/common.inc';
@@ -243,11 +231,7 @@ function shield_boot() {
     }
   }
 
-  $authenticated = $php_auth && $_SERVER['PHP_AUTH_USER'] === $user && $_SERVER['PHP_AUTH_PW'] === $pass;
-  if (!$authenticated && $auth_var) {
-    list($redir_user, $redir_pw) = explode(':', base64_decode(substr($_SERVER[$auth_var], 6)));
-    $authenticated = $redir_user == $user && $redir_pw == $pass;
-  }
+  $authenticated = $credentials && $credentials[0] === $user && $credentials[1] === $pass;
 
   // A successful authentication does not clear the recorded failures, like
   // core's user login IP flood control. Browsers send the credentials with
@@ -270,6 +254,45 @@ function shield_boot() {
 
   backdrop_send_headers($headers, TRUE);
   exit;
+}
+
+/**
+ * Returns the credentials submitted with the request.
+ *
+ * Only one pair of credentials is returned, so that every request is a single
+ * guess for the flood control.
+ *
+ * @param array $server
+ *   The server variables of the request, usually $_SERVER.
+ * @param string $sapi
+ *   The PHP server API, usually php_sapi_name().
+ *
+ * @return array|null
+ *   An array of the user name and the password, or NULL if no user name was
+ *   submitted.
+ */
+function shield_get_credentials(array $server, $sapi) {
+  // If we have mod_php, PHP-FPM that received the Authorization header, or
+  // the credentials were passed as a URL parameter, they are in PHP_AUTH_USER
+  // and PHP_AUTH_PW.
+  if (!empty($server['PHP_AUTH_USER']) && isset($server['PHP_AUTH_PW'])) {
+    return array((string) $server['PHP_AUTH_USER'], (string) $server['PHP_AUTH_PW']);
+  }
+
+  // With (some sort of) CGI, a rewrite rule can pass the Authorization header
+  // in REMOTE_USER. Servers such as nginx set REMOTE_USER to the plain user
+  // name instead, which is not a credential to compare.
+  if (substr($sapi, 0, 3) == 'cgi' || substr($sapi, 0, 3) == 'fpm') {
+    $auth_var = isset($server['REDIRECT_REMOTE_USER']) ? 'REDIRECT_REMOTE_USER' : 'REMOTE_USER';
+    if (!empty($server[$auth_var]) && preg_match('/^Basic\s+(\S+)$/i', $server[$auth_var], $matches)) {
+      $parts = explode(':', (string) base64_decode($matches[1]), 2);
+      if ($parts[0] !== '') {
+        return array($parts[0], isset($parts[1]) ? $parts[1] : '');
+      }
+    }
+  }
+
+  return NULL;
 }
 
 /**
