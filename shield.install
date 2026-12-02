@@ -5,6 +5,16 @@
  */
 
 /**
+ * Implements hook_install().
+ */
+function shield_install() {
+  // New installs are protected by default. Existing sites have to opt in, see
+  // shield_update_1100(), because blocking by IP address can lock out all
+  // visitors of a site behind a reverse proxy that core does not know about.
+  config_set('shield.settings', 'flood_control', TRUE);
+}
+
+/**
  * Implements hook_requirements().
  */
 function shield_requirements($phase) {
@@ -16,22 +26,25 @@ function shield_requirements($phase) {
     $requirements['shield_boost'] = array(
       'title' => $t('Shield'),
       'value' => $t('Boost caching suppressed'),
-      'description' => $t('Shield prevents shielded pages from being cached by 
-      Boost. This is because a Boost cache file can be delivered to 
-      unauthenticated users via the Boost .htaccess rules before Shield can 
+      'description' => $t('Shield prevents shielded pages from being cached by
+      Boost. This is because a Boost cache file can be delivered to
+      unauthenticated users via the Boost .htaccess rules before Shield can
       influence authentication.'),
       'severity' => REQUIREMENT_WARNING,
     );
   }
 
-  return $requirements;
-}
+  // Only warn while Shield protects the site with credentials to brute force.
+  if ($phase === 'runtime' && !config_get('shield.settings', 'flood_control') && config_get('shield.settings', 'user') && config_get('shield.settings', 'enabled')) {
+    $requirements['shield_flood_control'] = array(
+      'title' => $t('Shield flood control'),
+      'value' => $t('Disabled'),
+      'description' => $t('Shield evaluates an unlimited number of failed authentication attempts, so its credentials can be brute forced. Enable flood control on the <a href="@url">Shield settings page</a>, or set the shield.settings:flood_control config to TRUE, for example with <code>bee cset shield.settings flood_control 1</code> or <code>$config[\'shield.settings\'][\'flood_control\'] = TRUE;</code> in settings.php. Flood control counts failed attempts per IP address as returned by ip_address(), which ignores the shield.settings:remote_address variable: behind a reverse proxy, set the reverse_proxy, reverse_proxy_addresses and, if needed, reverse_proxy_header variables in settings.php first, so that visitors are not blocked together under the address of the proxy.', array('@url' => url('admin/config/system/shield'))),
+      'severity' => REQUIREMENT_WARNING,
+    );
+  }
 
-/**
- * Implements hook_uninstall().
- */
-function shield_uninstall() {
-  
+  return $requirements;
 }
 
 /**
@@ -44,13 +57,11 @@ function shield_enable() {
   backdrop_set_message(filter_xss_admin($message));
 }
 
-
-
 /**
  * Implements hook_update_last_removed().
  */
 function shield_update_last_removed() {
-  return 7001;
+  return 7002;
 }
 
 /**
@@ -80,4 +91,11 @@ function shield_update_1000() {
   update_variable_del('shield_paths');
   update_variable_del('shield_ignored_addresses');
   update_variable_del('shield_remote_address');
+}
+
+/**
+ * Explains the new Shield flood control, which existing sites have to enable.
+ */
+function shield_update_1100() {
+  return t('Shield can now block an IP address that repeatedly fails to authenticate, using the user.flood login flood limits (flood_ip_limit and flood_ip_window). This is not enabled on existing sites, whose Shield credentials can still be brute forced. Enable flood control on the Shield settings page, or set the shield.settings:flood_control variable to TRUE (for example with "bee cset shield.settings flood_control 1" or $config[\'shield.settings\'][\'flood_control\'] = TRUE; in settings.php). Flood control counts failed attempts per IP address as returned by ip_address(), which ignores the remote_address configuration setting: behind a reverse proxy, set the reverse_proxy, reverse_proxy_addresses and, if needed, reverse_proxy_header values in settings.php first, so that visitors are not blocked together under the address of the proxy.');
 }

@@ -201,24 +201,65 @@ function shield_boot() {
   // Attempt to authenticate user.
   $user = $config->get('user');
   $pass = $config->get('pass');
-  // If we have mod_php.
-  if (!empty($_SERVER['PHP_AUTH_USER']) && isset($_SERVER['PHP_AUTH_PW']) && $_SERVER['PHP_AUTH_USER'] === $user && $_SERVER['PHP_AUTH_PW'] === $pass) {
+
+  // Find out which credentials, if any, were submitted. If we have mod_php,
+  // or the credentials were passed as a URL parameter, they are in
+  // PHP_AUTH_USER and PHP_AUTH_PW.
+  $php_auth = !empty($_SERVER['PHP_AUTH_USER']) && isset($_SERVER['PHP_AUTH_PW']);
+  $auth_var = NULL;
+  if (substr(php_sapi_name(), 0, 3) == 'cgi' || substr(php_sapi_name(), 0, 3) == 'fpm') {
+    // We have (some sort of) CGI.
+    $auth_var = isset($_SERVER['REDIRECT_REMOTE_USER']) ? 'REDIRECT_REMOTE_USER' : 'REMOTE_USER';
+    if (empty($_SERVER[$auth_var])) {
+      $auth_var = NULL;
+    }
+  }
+
+  // Flood control. The check has to happen before the credentials are
+  // compared, otherwise an attacker would keep getting an unlimited number of
+  // guesses evaluated, one per request. Requests without a user name, such as
+  // the first request of a browser, are not attempts and are not counted. The
+  // client is identified by ip_address(), which honors core's reverse_proxy
+  // settings but not shield_remote_address: that key can name a header the
+  // client controls, which would let an attacker pick a new identifier for
+  // every guess.
+  $flood = $config->get('flood_control') && ($php_auth || $auth_var) && ip_address();
+  if ($flood) {
+    // The flood functions are not loaded this early in the bootstrap.
+    require_once BACKDROP_ROOT . '/core/includes/common.inc';
+    // Reuse core's user login flood settings rather than duplicating them.
+    $flood_limit = $config->get('flood_limit') ?? 50;
+    $flood_window = $config->get('flood_window') ?? 3600;
+    if (!flood_is_allowed('shield_failed_login_ip', $flood_limit, $flood_window)) {
+      backdrop_send_headers(array(
+        'status' => '429 Too Many Requests',
+        // An upper bound, the block lifts once enough failures expire.
+        'Retry-After' => $flood_window,
+        // Make sure no proxy hands the blocked response to somebody else.
+        'Cache-Control' => 'no-store, private',
+      ), TRUE);
+      print 'Access temporarily blocked due to multiple failed authentication attempts. Please try again later.';
+      exit;
+    }
+  }
+
+  $authenticated = $php_auth && $_SERVER['PHP_AUTH_USER'] === $user && $_SERVER['PHP_AUTH_PW'] === $pass;
+  if (!$authenticated && $auth_var) {
+    list($redir_user, $redir_pw) = explode(':', base64_decode(substr($_SERVER[$auth_var], 6)));
+    $authenticated = $redir_user == $user && $redir_pw == $pass;
+  }
+
+  // A successful authentication does not clear the recorded failures, like
+  // core's user login IP flood control. Browsers send the credentials with
+  // every request, so clearing them would let an attacker who shares an IP
+  // address with a legitimate user keep guessing without limit.
+  if ($authenticated) {
     return;
   }
-  elseif (substr(php_sapi_name(), 0, 3) == 'cgi' || substr(php_sapi_name(), 0, 3) == 'fpm') {
-    // We have (some sort of) CGI.
-    if (isset($_SERVER['REDIRECT_REMOTE_USER'])) {
-      $auth_var = 'REDIRECT_REMOTE_USER';
-    }
-    else {
-      $auth_var = 'REMOTE_USER';
-    }
-    if (!empty($_SERVER[$auth_var])) {
-      list($redir_user, $redir_pw) = explode(':', base64_decode(substr($_SERVER[$auth_var], 6)));
-      if ($redir_user == $user && $redir_pw == $pass) {
-        return;
-      }
-    }
+
+  // Record the failed authentication attempt.
+  if ($flood) {
+    flood_register_event('shield_failed_login_ip', $flood_window);
   }
 
   $print = $config->get('print');

@@ -1,0 +1,358 @@
+<?php
+/**
+ * @file
+ * Tests the flood control of failed Shield authentications.
+ */
+
+/**
+ * Tests that repeated failed Shield authentications get blocked.
+ */
+class ShieldFloodControlTestCase extends BackdropWebTestCase {
+
+  /**
+   * The message sent to a blocked IP address.
+   */
+  const BLOCKED_MESSAGE = 'Access temporarily blocked due to multiple failed authentication attempts. Please try again later.';
+
+  /**
+   * {@inheritdoc}
+   */
+  public function setUp() {
+    parent::setUp(array('shield'));
+    $config = config('shield.settings');
+    $config->set('user', 'user');
+    $config->set('pass', 'password');
+    $config->save();
+    $config = config('user.flood');
+    $config->set('flood_ip_limit', 2);
+    $config->set('flood_ip_window', 3600);
+    $config->save();
+  }
+
+  /**
+   * Requests the user page with the given Shield credentials.
+   *
+   * @param string|null $pass
+   *   The password to send, or NULL to send no credentials.
+   * @param string $name
+   *   The user name to send.
+   * @param string $path
+   *   The path to request.
+   */
+  protected function shieldGet($pass, $name = 'user', $path = 'user/login') {
+    $headers = array();
+    if (isset($pass)) {
+      $headers[] = 'Authorization: Basic ' . base64_encode($name . ':' . $pass);
+    }
+    $this->backdropGet($path, array(), $headers);
+  }
+
+  /**
+   * Asserts that the current response is the flood control block.
+   *
+   * @param int $window
+   *   The flood control window the response has to report.
+   */
+  protected function assertBlocked($window = 3600) {
+    $this->assertResponse(429, 'The IP address is blocked.');
+    $this->assertEqual($this->backdropGetHeader('retry-after'), $window, 'Retry-After reports the flood control window.');
+    $this->assertEqual($this->backdropGetHeader('cache-control'), 'no-store, private', 'The blocked response is not cacheable.');
+    $this->assertRaw(self::BLOCKED_MESSAGE, 'The blocked message is shown.');
+  }
+
+  /**
+   * Returns the number of recorded failed Shield authentications.
+   *
+   * @return int
+   *   The number of shield_failed_login_ip flood events.
+   */
+  protected function countFailures() {
+    return (int) db_query("SELECT COUNT(*) FROM {flood} WHERE event = 'shield_failed_login_ip'")->fetchField();
+  }
+
+  /**
+   * Fails twice, so that the next attempt is blocked, and gets the identifier.
+   *
+   * @return string
+   *   The IP address the site records the failures for.
+   */
+  protected function reachLimit() {
+    for ($i = 0; $i < 2; $i++) {
+      $this->shieldGet('wrong');
+      $this->assertResponse(401, 'A failed authentication below the limit gets the authentication prompt.');
+    }
+    return db_query("SELECT identifier FROM {flood} WHERE event = 'shield_failed_login_ip'")->fetchField();
+  }
+
+  /**
+   * Tests that flood control is enabled on new installs.
+   */
+  public function testNewInstallDefault() {
+    $this->assertIdentical(config_get('shield.settings', 'flood_control'), TRUE, 'Flood control is enabled on a new install.');
+  }
+
+  /**
+   * Tests that repeated failed authentications get blocked.
+   */
+  public function testFloodControl() {
+    // Attempts below the limit only get the regular authentication prompt.
+    for ($i = 0; $i < 2; $i++) {
+      $this->shieldGet('wrong');
+      $this->assertResponse(401, 'A failed authentication below the limit gets the authentication prompt.');
+    }
+    $this->assertEqual($this->countFailures(), 2, 'The failed authentications are recorded.');
+
+    // Once the limit is reached the IP address is blocked.
+    $this->shieldGet('wrong');
+    $this->assertBlocked();
+    $this->assertEqual($this->countFailures(), 2, 'A blocked attempt is not recorded.');
+
+    // A blocked IP address must not get its credentials evaluated at all,
+    // otherwise the brute force could simply continue past the limit.
+    $this->shieldGet('password');
+    $this->assertBlocked();
+
+    // Raising the limit lifts the block, and the correct credentials work.
+    config_set('user.flood', 'flood_ip_limit', 10);
+    $this->shieldGet('password');
+    $this->assertResponse(200, 'The correct credentials are accepted once the IP address is no longer blocked.');
+
+    // Browsers send the credentials with every request, so a successful
+    // authentication must not clear the failures, otherwise an attacker who
+    // shares the IP address with a legitimate user could keep guessing.
+    $this->assertEqual($this->countFailures(), 2, 'A successful authentication does not clear the recorded failures.');
+    config_set('user.flood', 'flood_ip_limit', 2);
+    $this->shieldGet('wrong');
+    $this->assertBlocked();
+  }
+
+  /**
+   * Tests that a wrong user name counts as a failed authentication.
+   */
+  public function testWrongUserName() {
+    for ($i = 0; $i < 2; $i++) {
+      $this->shieldGet('password', 'wrong');
+      $this->assertResponse(401, 'A wrong user name gets the authentication prompt.');
+    }
+    $this->assertEqual($this->countFailures(), 2, 'The failed authentications with a wrong user name are recorded.');
+    $this->shieldGet('password', 'wrong');
+    $this->assertBlocked();
+  }
+
+  /**
+   * Tests that the failures are counted per IP address.
+   */
+  public function testPerIpAddress() {
+    // Failures recorded for another IP address do not block this one.
+    for ($i = 0; $i < 5; $i++) {
+      db_insert('flood')
+        ->fields(array(
+          'event' => 'shield_failed_login_ip',
+          'identifier' => '192.0.2.1',
+          'timestamp' => REQUEST_TIME,
+          'expiration' => REQUEST_TIME + 3600,
+        ))
+        ->execute();
+    }
+    $this->shieldGet('wrong');
+    $this->assertResponse(401, 'Failures of another IP address do not block this one.');
+    $this->shieldGet('password');
+    $this->assertResponse(200, 'The correct credentials are accepted despite failures of another IP address.');
+    $this->assertEqual(db_query("SELECT COUNT(*) FROM {flood} WHERE event = 'shield_failed_login_ip' AND identifier = '192.0.2.1'")->fetchField(), 5, 'The failures of another IP address are kept.');
+  }
+
+  /**
+   * Tests that the block lifts once the failures are outside the window.
+   */
+  public function testBlockExpires() {
+    $this->reachLimit();
+    $this->shieldGet('wrong');
+    $this->assertBlocked();
+
+    db_update('flood')
+      ->expression('timestamp', 'timestamp - 3601')
+      ->condition('event', 'shield_failed_login_ip')
+      ->execute();
+    $this->shieldGet('password');
+    $this->assertResponse(200, 'The correct credentials are accepted once the failures are outside the window.');
+  }
+
+  /**
+   * Tests that pages Shield does not protect are neither blocked nor counted.
+   */
+  public function testUnprotectedRequests() {
+    $identifier = $this->reachLimit();
+    $this->shieldGet('wrong');
+    $this->assertBlocked();
+
+    // Excluded paths.
+    config_set('shield.settings', 'paths', 'user');
+    $this->shieldGet('wrong');
+    $this->assertResponse(200, 'A blocked IP address can access an excluded path.');
+    config_clear('shield.settings', 'paths');
+
+    // Ignored addresses.
+    config_set('shield.settings', 'ignored_addresses', $identifier);
+    $this->shieldGet('wrong');
+    $this->assertResponse(200, 'An ignored address is not blocked.');
+    config_clear('shield.settings', 'ignored_addresses');
+
+    // Shield disabled, and Shield without credentials.
+    config_set('shield.settings', 'enabled', 0);
+    $this->shieldGet('wrong');
+    $this->assertResponse(200, 'A blocked IP address can access the site while Shield is disabled.');
+    config_set('shield.settings', 'enabled', 1);
+    config_set('shield.settings', 'user', '');
+    $this->shieldGet('wrong');
+    $this->assertResponse(200, 'A blocked IP address can access the site while Shield has no credentials.');
+
+    $this->assertEqual($this->countFailures(), 2, 'Requests Shield does not protect are not recorded.');
+  }
+
+  /**
+   * Tests that pages served from the page cache are protected too.
+   */
+  public function testPageCache() {
+    config_set('system.core', 'cache', 1);
+    $this->shieldGet('password', 'user', '');
+    $this->shieldGet('password', 'user', '');
+    $this->assertEqual($this->backdropGetHeader('x-backdrop-cache'), 'HIT', 'The page is served from the page cache.');
+
+    for ($i = 0; $i < 2; $i++) {
+      $this->shieldGet('wrong', 'user', '');
+      $this->assertResponse(401, 'A failed authentication on a cached page gets the authentication prompt.');
+    }
+    $this->assertEqual($this->countFailures(), 2, 'The failed authentications on a cached page are recorded.');
+    $this->shieldGet('password', 'user', '');
+    $this->assertBlocked();
+    // Core sends the X-backdrop-Cache header before it invokes hook_boot(), so
+    // check that the cached page itself is not served.
+    $this->assertNoRaw('<html', 'A blocked IP address does not get the cached page.');
+  }
+
+  /**
+   * Tests that the flood control window comes from the user login settings.
+   */
+  public function testFloodControlWindow() {
+    config_set('user.flood', 'flood_ip_window', 1234);
+    for ($i = 0; $i < 2; $i++) {
+      $this->shieldGet('wrong');
+    }
+    $this->assertEqual(db_query("SELECT expiration - timestamp FROM {flood} WHERE event = 'shield_failed_login_ip'")->fetchField(), 1234, 'The failures are recorded for the user login window.');
+    $this->shieldGet('wrong');
+    $this->assertBlocked(1234);
+  }
+
+  /**
+   * Tests that requests without credentials are not counted as attempts.
+   */
+  public function testRequestsWithoutCredentials() {
+    for ($i = 0; $i < 4; $i++) {
+      $this->shieldGet(NULL);
+      $this->assertResponse(401, 'A request without credentials gets the authentication prompt.');
+    }
+    $this->assertEqual($this->countFailures(), 0, 'Requests without credentials are not recorded.');
+    $this->shieldGet('password');
+    $this->assertResponse(200, 'The correct credentials are accepted.');
+  }
+
+  /**
+   * Tests that credentials passed as a URL parameter are rate limited too.
+   */
+  public function testUrlParameterCredentials() {
+    $query = array('Authorization' => 'Basic ' . base64_encode('user:wrong'));
+    for ($i = 0; $i < 2; $i++) {
+      $this->backdropGet('user', array('query' => $query));
+      $this->assertResponse(401, 'A failed authentication through the URL parameter gets the authentication prompt.');
+    }
+    $this->assertEqual($this->countFailures(), 2, 'The failed authentications through the URL parameter are recorded.');
+    $this->backdropGet('user', array('query' => $query));
+    $this->assertBlocked();
+  }
+
+  /**
+   * Tests that flood control can be turned off.
+   */
+  public function testFloodControlDisabled() {
+    config_set('shield.settings', 'flood_control', FALSE);
+    for ($i = 0; $i < 4; $i++) {
+      $this->shieldGet('wrong');
+      $this->assertResponse(401, 'A failed authentication gets the authentication prompt while flood control is disabled.');
+    }
+    $this->assertEqual($this->countFailures(), 0, 'No failures are recorded while flood control is disabled.');
+  }
+
+  /**
+   * Tests that existing sites are not rate limited until they opt in.
+   */
+  public function testExistingSite() {
+    // A site upgrading from a release without flood control has no value
+    // stored, and the update does not enable it.
+    config_clear('shield.settings', 'flood_control');
+    module_load_install('shield');
+    $message = shield_update_1100();
+    $this->assertTrue(strpos($message, 'shield_flood_control') !== FALSE, 'The update explains how to enable flood control.');
+    $this->assertNull(config_get('shield.settings', 'flood_control'), 'The update does not enable flood control.');
+
+    for ($i = 0; $i < 4; $i++) {
+      $this->shieldGet('wrong');
+      $this->assertResponse(401, 'A failed authentication on an existing site gets the authentication prompt.');
+    }
+    $this->assertEqual($this->countFailures(), 0, 'No failures are recorded on an existing site.');
+
+    $requirements = shield_requirements('runtime');
+    $this->assertTrue(isset($requirements['shield_flood_control']), 'The status report warns about disabled flood control.');
+    $this->assertEqual($requirements['shield_flood_control']['severity'], REQUIREMENT_WARNING, 'The status report shows a warning.');
+
+    // There is nothing to brute force while Shield does not protect the site.
+    config_set('shield.settings', 'user', '');
+    $requirements = shield_requirements('runtime');
+    $this->assertFalse(isset($requirements['shield_flood_control']), 'The status report does not warn while Shield has no credentials.');
+    config_set('shield.settings', 'user', 'user');
+    config_set('shield.settings', 'enabled', 0);
+    $requirements = shield_requirements('runtime');
+    $this->assertFalse(isset($requirements['shield_flood_control']), 'The status report does not warn while Shield is disabled.');
+    config_set('shield.settings', 'enabled', 1);
+
+    // Opting in enables the flood control and removes the warning.
+    config_set('shield.settings', 'flood_control', TRUE);
+    $requirements = shield_requirements('runtime');
+    $this->assertFalse(isset($requirements['shield_flood_control']), 'The status report does not warn once flood control is enabled.');
+    for ($i = 0; $i < 2; $i++) {
+      $this->shieldGet('wrong');
+    }
+    $this->shieldGet('wrong');
+    $this->assertBlocked();
+  }
+
+  /**
+   * Tests the flood control setting on the settings form.
+   */
+  public function testSettingsForm() {
+    // Disable Shield, so that the browser can log in.
+    config_set('shield.settings', 'user', '');
+    $this->backdropLogin($this->backdropCreateUser(array('administer shield')));
+    $this->backdropGet('admin/config/system/shield');
+    $this->assertFieldChecked('edit-shield-flood-control', 'The settings form shows flood control as enabled.');
+    $this->backdropPost(NULL, array('shield_flood_control' => FALSE), t('Save configuration'));
+    $this->assertIdentical(config_get('shield.settings', 'flood_control'), 0, 'Flood control can be disabled on the settings form.');
+    $this->assertNoFieldChecked('edit-shield-flood-control', 'The settings form shows flood control as disabled.');
+
+    // An existing site without the variable sees the effective value.
+    config_clear('shield.settings', 'flood_control');
+    $this->backdropGet('admin/config/system/shield');
+    $this->assertNoFieldChecked('edit-shield-flood-control', 'The settings form shows flood control as disabled on an existing site.');
+    $this->backdropPost(NULL, array('shield_flood_control' => TRUE), t('Save configuration'));
+    $this->assertIdentical(config_get('shield.settings', 'flood_control'), 1, 'Flood control can be enabled on the settings form.');
+  }
+
+  /**
+   * Tests that uninstalling removes the flood control setting.
+   */
+  public function testUninstall() {
+    module_disable(array('shield'));
+    backdrop_uninstall_modules(array('shield'));
+    $this->assertNull(config_get('shield.settings', 'flood_control'), 'Uninstalling removes the flood control setting.');
+  }
+
+}

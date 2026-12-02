@@ -9,9 +9,9 @@
  */
 function shield_admin_settings($form, &$form_state) {
   $config = config('shield.settings');
-  
+
   $form['#config'] = 'shield.settings';
-  
+
   $form['description'] = array(
     '#type' => 'item',
     '#title' => t('Shield settings'),
@@ -23,6 +23,13 @@ function shield_admin_settings($form, &$form_state) {
     '#title' => t('Enable shield module'),
     '#description' => t('Set whether shield is active or not.'),
     '#default_value' => $config->get('enabled'),
+  );
+
+  $form['flood_control'] = array(
+    '#type' => 'checkbox',
+    '#title' => t('Enable flood control'),
+    '#description' => t('Block an IP address that repeatedly fails to authenticate, to prevent the credentials from being brute forced. The limits are taken from the user login flood settings (the user_failed_login_ip_limit and user_failed_login_ip_window variables). Failed attempts are counted per IP address as returned by ip_address(), which ignores the Remote address key below. Behind a reverse proxy, set the reverse_proxy, reverse_proxy_addresses and, if needed, reverse_proxy_header variables in settings.php, otherwise all visitors are blocked together under the address of the proxy. While an IP address is blocked, even the correct credentials are refused. To unblock all IP addresses, delete the shield_failed_login_ip events from the flood table. It is strongly recommended to keep this enabled.'),
+    '#default_value' => $config->get('flood_control'),
   );
 
   $form['exceptions'] = array(

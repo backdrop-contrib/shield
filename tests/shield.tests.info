@@ -1,0 +1,5 @@
+[ShieldFloodControlTestCase]
+name = Shield flood control
+description = Checks that an IP address that repeatedly fails to authenticate is blocked, and that existing sites have to opt in.
+group = Shield
+file = shield_flood_control.test

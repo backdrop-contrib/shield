@@ -29,6 +29,15 @@ function shield_variable_info($options) {
     'multidomain' => TRUE,
   );
 
+  $variable['flood_control'] = array(
+    'title' => t('Enable flood control', array(), $options),
+    'description' => t('Block an IP address that repeatedly fails to authenticate, to prevent the credentials from being brute forced.', array(), $options),
+    'type' => 'boolean',
+    'default' => FALSE,
+    'group' => 'shield',
+    'multidomain' => TRUE,
+  );
+
   // Exception
   $variable['allow_cli'] = array(
     'title' => t('Allow command line access', array(), $options),
